@@ -1,11 +1,42 @@
+import logging
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
 from app.routers.weekend import router as weekend_router
 
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # startup: inicia bot Telegram em background se configurado
+    bot = None
+    try:
+        from app.services.bot_service import get_bot
+
+        bot = get_bot()
+        if bot.is_enabled():
+            await bot.start()
+            logger.info("Bot Telegram iniciado (polling)")
+        else:
+            logger.info("Bot Telegram desabilitado (sem BOT_TOKEN)")
+    except Exception as e:
+        logger.warning("Falha ao iniciar bot: %s", e)
+    yield
+    # shutdown
+    if bot:
+        try:
+            await bot.stop()
+        except Exception:
+            pass
+
+
 app = FastAPI(
     title="RaceHub - F1 API",
-    description="API de Fórmula 1 com módulo de atualizações de fim de semana (treinos/sprint/quali/corrida) via Ollama Cloud + email/telegram",
-    version="0.2.0",
+    description="API de Fórmula 1 com módulo de atualizações de fim de semana (treinos/sprint/quali/corrida) via Ollama Cloud + email/telegram + Motorsport (UOL/com)",
+    version="0.3.0",
+    lifespan=lifespan,
 )
 
 # Módulo isolado: fim de semana de corrida (não altera rotas existentes)

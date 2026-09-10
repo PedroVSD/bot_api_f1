@@ -5,6 +5,7 @@ Orquestrador: ingest -> LLM -> notify
 from app.core.config import get_settings
 from app.repositories.espn_provider import EspnProvider
 from app.repositories.globo_provider import GloboProvider
+from app.repositories.motorsport_provider import MotorsportProvider
 from app.repositories.openf1_provider import OpenF1Provider
 from app.repositories.weekend_provider import JolpicaProvider, build_raw_message
 from app.schemas.weekend import NotifyRequest, NotifyResponse, WeekendInfo
@@ -18,7 +19,7 @@ def get_provider(name: str | None = None):
     # suporte a lista "jolpica,espn" — pega primeiro para compatibilidade
     provider_name = provider_name.split(",")[0].strip()
     if provider_name in ("all", "multi", "todos"):
-        return get_providers("jolpica,espn,globo,openf1")[0]
+        return get_providers("jolpica,espn,globo,openf1,motorsport")[0]
     if provider_name in ("espn", "espn_provider", "espn_standings", "espn_news"):
         return EspnProvider(
             classificacao_url=s.espn_classificacao_url,
@@ -28,6 +29,13 @@ def get_provider(name: str | None = None):
         return OpenF1Provider(base_url=s.openf1_base_url)
     if provider_name in ("globo", "ge", "ge.globo", "globo_provider"):
         return GloboProvider(home_url=s.globo_home_url, calendario_url=s.globo_calendario_url)
+    if provider_name in ("motorsport", "motorsport_provider", "motorsport_com", "motosport", "uol"):
+        return MotorsportProvider(
+            news_url=s.motorsport_news_url,
+            uol_url=s.motorsport_uol_url,
+            standings_url=s.motorsport_standings_url,
+            schedule_url=s.motorsport_schedule_url,
+        )
     # default jolpica + aliases
     return JolpicaProvider(base_url=s.jolpica_base_url)
 
@@ -37,7 +45,7 @@ def get_providers(names: str | None = None) -> list:
     s = get_settings()
     raw = (names or s.weekend_provider or "jolpica").lower().strip()
     if raw in ("all", "multi", "todos"):
-        raw = "jolpica,espn,globo,openf1"
+        raw = "jolpica,espn,globo,openf1,motorsport"
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     if not parts:
         parts = ["jolpica"]
@@ -49,6 +57,15 @@ def get_providers(names: str | None = None) -> list:
             providers.append(OpenF1Provider(base_url=s.openf1_base_url))
         elif p in ("globo", "ge", "ge.globo", "globo_provider"):
             providers.append(GloboProvider(home_url=s.globo_home_url, calendario_url=s.globo_calendario_url))
+        elif p in ("motorsport", "motorsport_provider", "motorsport_com", "motosport", "uol", "motorsport_uol"):
+            providers.append(
+                MotorsportProvider(
+                    news_url=s.motorsport_news_url,
+                    uol_url=s.motorsport_uol_url,
+                    standings_url=s.motorsport_standings_url,
+                    schedule_url=s.motorsport_schedule_url,
+                )
+            )
         else:
             providers.append(JolpicaProvider(base_url=s.jolpica_base_url))
     return providers
@@ -56,7 +73,14 @@ def get_providers(names: str | None = None) -> list:
 
 def _label_for(provider) -> str:
     name = provider.__class__.__name__.replace("Provider", "")
-    mapping = {"Jolpica": "Jolpica (Ergast)", "Espn": "ESPN Brasil", "OpenF1": "OpenF1 Live", "Globo": "ge.globo", "Ge": "ge.globo"}
+    mapping = {
+        "Jolpica": "Jolpica (Ergast)",
+        "Espn": "ESPN Brasil",
+        "OpenF1": "OpenF1 Live",
+        "Globo": "ge.globo",
+        "Ge": "ge.globo",
+        "Motorsport": "Motorsport.com/UOL",
+    }
     return mapping.get(name, name)
 
 

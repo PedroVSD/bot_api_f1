@@ -15,6 +15,10 @@ class WeekendSettings(BaseSettings):
     openf1_base_url: str = "https://api.openf1.org/v1"
     globo_home_url: str = "https://ge.globo.com/motor/formula-1/"
     globo_calendario_url: str = "https://ge.globo.com/motor/formula-1/noticia/2026/03/14/f1-2026-veja-como-fica-calendario-sem-gps-do-bahrein-e-arabia-saudita.ghtml"
+    motorsport_news_url: str = "https://www.motorsport.com/f1/news/"
+    motorsport_uol_url: str = "https://motorsport.uol.com.br/f1/"
+    motorsport_standings_url: str = "https://www.motorsport.com/f1/standings/2026/"
+    motorsport_schedule_url: str = "https://www.motorsport.com/f1/schedule/2026/"
 
     # --- Ollama Cloud ---
     ollama_api_key: str | None = None

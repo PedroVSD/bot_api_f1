@@ -162,20 +162,43 @@ class JolpicaProvider:
 
 
 def build_raw_message(weekend: WeekendInfo, session: SessionType, results: list[SessionResultItem]) -> str:
-    """Gera mensagem bruta factual que será enviada à LLM."""
+    """Gera mensagem bruta factual que será enviada à LLM. Usa horário local do sistema."""
     from app.schemas.weekend import SESSION_LABELS
+
+    try:
+        from app.core.timezone import format_session_time, utc_to_local
+
+        date_local, time_local = utc_to_local(weekend.date, weekend.time)
+        date_display = date_local
+        time_display = f" {time_local}" if time_local else ""
+        # tenta inferir tz local
+        from app.core.timezone import get_local_tz
+        tz_name = str(get_local_tz().key) if hasattr(get_local_tz(), "key") else "local"
+    except Exception:
+        date_display, time_display = weekend.date, f" {weekend.time}" if weekend.time else ""
+        tz_name = "UTC"
 
     label = SESSION_LABELS.get(session, session.value)
     header = (
         f"🏁 {weekend.race_name} - {label}\n"
         f"📍 {weekend.circuit_name} ({weekend.locality}, {weekend.country})\n"
-        f"📅 {weekend.date} | Temporada {weekend.season} - Rodada {weekend.round}\n"
+        f"📅 {date_display}{time_display} ({tz_name}) | Temporada {weekend.season} - Rodada {weekend.round}\n"
     )
     if not results:
-        header += "\nResultados ainda não disponíveis. Horários do fim de semana:\n"
+        header += "\nResultados ainda não disponíveis. Horários do fim de semana (horário local):\n"
         for k, v in weekend.sessions.items():
-            if v:
-                header += f" - {k}: {v.get('date')} {v.get('time','')}\n"
+            if v and isinstance(v, dict):
+                formatted = None
+                try:
+                    from app.core.timezone import format_session_time
+
+                    formatted = format_session_time(v)
+                except Exception:
+                    formatted = f"{v.get('date')} {v.get('time','')}"
+                fallback = f"{v.get('date')} {v.get('time','')}"
+                header += f" - {k}: {formatted or fallback}\n"
+            elif v:
+                header += f" - {k}: {v}\n"
         return header.strip()
 
     lines = [header, f"\nResultados - {label}:\n"]
