@@ -4,23 +4,43 @@ API em FastAPI que alimenta um Bot do Telegram com notícias e informações da 
 
 ## O que o projeto faz
 
-- **Notícias e fim de semana de corrida:** busca dados de múltiplas fontes (Jolpica/Ergast, ESPN, ge.globo, OpenF1, Motorsport.com/UOL), sintetiza com LLM (Ollama Cloud) e envia via Telegram/e-mail.
-- **Bot do Telegram:** sobe junto com a API (polling) e responde comandos.
-- **Previsão Random Forest:** modelo que prevê o vencedor da corrida, consultável pela API e pelo bot.
+- **Notícias:** Google Notícias, ESPN, ge.globo e Motorsport UOL, sem repetição e da mais nova para a mais antiga.
+- **Dados do campeonato:** calendário, resultados e classificação vindos da ESPN, Jolpica (Ergast) e OpenF1.
+- **Ao vivo:** posições da sessão em andamento, com avisos automáticos no Telegram.
+- **Resumo com LLM:** junta tudo, reescreve com Google Gemini ou Ollama Cloud e envia por Telegram/e-mail.
+- **Previsão de vencedor (em construção):** o modelo Random Forest ainda não foi treinado; por enquanto a API devolve a pole position como favorita.
 
-Não faz mais parte do escopo: dashboard, autenticação/login, CRUD de pilotos/equipes, estatísticas gerais.
+## Fontes
+
+| Fonte | Usada para | Observação |
+|-------|------------|------------|
+| ESPN | calendário, resultados, classificação, ao vivo, notícias | API do próprio site, sem documentação oficial |
+| Jolpica | resultados com tempos e pontos, equipes | não publica treinos |
+| OpenF1 | treinos, direção de prova | o plano gratuito libera cada sessão ~30 min após o fim |
+| Google Notícias | notícias | os termos do feed RSS só permitem uso pessoal e não comercial |
+| ge.globo, Motorsport UOL | notícias | |
+
+Uma fonte só informa resultado quando tem o resultado real daquela sessão; caso contrário devolve vazio.
+
+## LLM
+
+`LLM_PROVIDER` define a ordem de tentativa; se a primeira falhar ou estourar a cota, usa a seguinte. Sem nenhuma disponível, vai a mensagem bruta.
+
+- **Gemini:** crie a chave em https://aistudio.google.com/apikey. O plano gratuito tem limite de uso, e o Google pode usar os textos enviados para melhorar os produtos dele.
+- **Ollama Cloud:** crie a chave em https://ollama.com/settings/keys.
 
 ## Bot do Telegram
 
-Comandos:
-
 - `/news` — últimas notícias
+- `/live` — sessão ao vivo; `/live on` avisa início, trocas no top 3, parciais a cada 10 voltas e fim; `/live off` desliga
 - `/race` — corrida desta semana ou próxima corrida
-- `/quali` — grid da qualificação
+- `/quali` — resultado da qualificação
+- `/standings` — classificação do campeonato
 - `/driver <nome>` — info sobre um piloto (ex: `/driver Bortoleto`)
 - `/drivers` — pilotos em foco
-- `/predict` — previsão do vencedor (Random Forest)
 - `/help` — ajuda
+
+As inscrições do `/live on` ficam em memória: se o servidor reiniciar, é preciso ativar de novo.
 
 ## Endpoints principais
 
@@ -28,32 +48,33 @@ Comandos:
 |--------|------|-----------|
 | GET | `/weekend/next` | Próxima corrida |
 | GET | `/weekend/schedule` | Calendário completo |
+| GET | `/weekend/live` | Sessão ao vivo |
 | GET | `/weekend/news?limit=8` | Últimas notícias |
 | GET | `/weekend/standings` | Classificação do campeonato |
-| POST | `/weekend/notify` | Gera resumo (LLM) e envia para Telegram/e-mail |
-| POST | `/prediction/winner` | Prevê vencedor (Random Forest) |
+| GET | `/weekend/preview?session_type=race` | Texto que iria para a LLM |
+| POST | `/weekend/notify` | Gera o resumo e envia (exige header `X-API-Key`) |
+| POST | `/prediction/winner` | Previsão do vencedor |
 | POST | `/prediction/build-dataset` | Gera dataset para treinar o modelo |
-| GET | `/prediction/model-status` | Status do modelo (`models/rf_winner.joblib`) |
 
 Docs interativas: `http://127.0.0.1:8000/docs`
 
 ## Como rodar
 
 ```bash
-cp .env.example .env  # preencha TELEGRAM_BOT_TOKEN, OLLAMA_API_KEY, etc.
+cp .env.example .env  # preencha TELEGRAM_BOT_TOKEN, GEMINI_API_KEY e/ou OLLAMA_API_KEY, NOTIFY_API_KEY etc.
 uv sync
 uv run uvicorn app.main:app --reload
+uv run pytest
 ```
 
-## Configuração mínima (.env)
+Enviar o resumo da corrida:
 
-```env
-TELEGRAM_BOT_TOKEN=seu_token_do_BotFather
-TELEGRAM_CHAT_ID=seu_chat_id
-OLLAMA_API_KEY=sua_chave
-WEEKEND_PROVIDER=all
+```bash
+curl -X POST http://127.0.0.1:8000/weekend/notify \
+  -H "X-API-Key: $NOTIFY_API_KEY" -H "Content-Type: application/json" \
+  -d '{"session_type": "race"}'
 ```
 
 ## Stack
 
-FastAPI, httpx, BeautifulSoup4 + lxml, Ollama Cloud, scikit-learn (Random Forest), Telegram Bot API.
+FastAPI, httpx, Google Gemini / Ollama Cloud, Telegram Bot API.

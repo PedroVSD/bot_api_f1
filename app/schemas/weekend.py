@@ -1,4 +1,6 @@
+from datetime import datetime
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -24,6 +26,16 @@ SESSION_LABELS: dict[SessionType, str] = {
     SessionType.race: "Corrida",
 }
 
+# Chaves de WeekendInfo.sessions, na ordem em que as sessões acontecem
+SESSION_KEY_LABELS: dict[str, str] = {
+    "FirstPractice": "Treino Livre 1",
+    "SecondPractice": "Treino Livre 2",
+    "ThirdPractice": "Treino Livre 3",
+    "SprintQualifying": "Qualificação Sprint",
+    "Sprint": "Sprint",
+    "Qualifying": "Qualificação",
+}
+
 
 class SessionResultItem(BaseModel):
     position: str
@@ -43,39 +55,57 @@ class WeekendInfo(BaseModel):
     country: str
     date: str
     time: str | None = None
-    sessions: dict = Field(default_factory=dict)  # horários crus da API
+    sessions: dict = Field(default_factory=dict)  # chaves de SESSION_KEY_LABELS -> {date, time} em UTC
 
 
-class RawUpdate(BaseModel):
-    weekend: WeekendInfo
+class StandingItem(BaseModel):
+    """Posição de um piloto no campeonato."""
+
+    position: str
+    driver: str
+    points: str
+    team: str = ""
+    wins: str | None = None
+    number: str | None = None
+    nationality: str | None = None
+    season: str
+
+
+class NewsItem(BaseModel):
+    title: str
+    link: str
+    source: str
+    published: datetime | None = None
+    summary: str | None = None
+
+
+class LiveSession(BaseModel):
+    id: str
+    status: Literal["live", "finished", "scheduled"]
+    race_name: str
     session_type: SessionType
-    results: list[SessionResultItem] = Field(default_factory=list)
-    raw_message: str
-
-
-class EnhancedUpdate(BaseModel):
-    weekend: WeekendInfo
-    session_type: SessionType
-    raw_message: str
-    enhanced_message: str
-    llm_model: str | None = None
-    fallback_used: bool = False
+    session_label: str
+    start: datetime
+    lap: int | None = None
+    detail: str | None = None
+    positions: list[SessionResultItem] = Field(default_factory=list)
+    track_events: list[str] = Field(default_factory=list)  # direção de prova (OpenF1)
 
 
 class NotifyRequest(BaseModel):
     session_type: SessionType = Field(description="Sessão do fim de semana para notificar")
     year: str | None = Field(default=None, description="Ano da temporada, default = atual")
-    round: str | None = Field(default=None, description="Rodada, default = próxima corrida")
+    round: str | None = Field(default=None, description="Rodada, default = corrida recente (até 3 dias) ou próxima")
     dry_run: bool = Field(default=False, description="Se true, não envia email/telegram, só retorna mensagem")
     force_llm: bool = Field(
-        default=True, description="Se true, tenta usar Ollama Cloud; se false, usa mensagem bruta"
+        default=True, description="Se true, reescreve com a LLM configurada; se false, usa mensagem bruta"
     )
     channels: list[str] | None = Field(
         default=None, description="Canais: email, telegram. Default = todos configurados"
     )
     provider: str | None = Field(
         default=None,
-        description="Provider: jolpica (default), espn, openf1, all (síntese multi-fonte). Aceita lista separada por vírgula: 'jolpica,espn,openf1'",
+        description="Fontes separadas por vírgula. Dados: jolpica, espn, openf1. Notícias: google, espn, globo, motorsport. 'all' usa todas",
     )
 
 
@@ -85,4 +115,5 @@ class NotifyResponse(BaseModel):
     raw_message: str
     enhanced_message: str
     llm_used: bool
+    llm_model: str | None = None
     dispatched: dict  # ex: {"email": true, "telegram": false, "reasons": {...}}

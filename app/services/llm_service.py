@@ -1,92 +1,109 @@
 """
-Cliente Ollama Cloud para edição/polimento da mensagem do fim de semana.
+Reescrita da mensagem por LLM: Ollama Cloud e/ou Google Gemini.
 
-API: https://ollama.com/docs/api  (Ollama Cloud)
-  POST {base_url}/api/chat
-  Headers: Authorization: Bearer <OLLAMA_API_KEY>
-  Body: { model, messages: [{role, content}], stream: false }
-
-Fallback: se sem API key ou falha, retorna a mensagem bruta.
+LLM_PROVIDER define a ordem de tentativa (ex: "gemini,ollama"). Quem não tem chave é pulado;
+se todas falharem, a mensagem bruta segue como está.
 """
+
+import logging
 
 import httpx
 
 from app.core.config import get_settings
 
-TIMEOUT = 30.0
+log = logging.getLogger(__name__)
+
+TIMEOUT = 60.0
+INSTRUCTION = (
+    "\n\nReescreva a mensagem acima em PT-BR, de forma atraente para envio por e-mail/Telegram. "
+    "Mantenha factual. Se resultados estiverem vazios, destaque os horários."
+)
+
+
+async def _post(url: str, headers: dict, payload: dict) -> dict:
+    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        resp = await client.post(url, json=payload, headers=headers)
+        resp.raise_for_status()
+        return resp.json()
 
 
 class OllamaClient:
-    def __init__(
-        self,
-        api_key: str | None = None,
-        model: str | None = None,
-        base_url: str | None = None,
-        system_prompt: str | None = None,
-    ):
+    """https://ollama.com/docs/api"""
+
+    def __init__(self) -> None:
         s = get_settings()
-        self.api_key = api_key or s.ollama_api_key
-        self.model = model or s.ollama_model
-        self.base_url = (base_url or s.ollama_base_url).rstrip("/")
-        self.system_prompt = system_prompt or s.ollama_system_prompt
+        self.api_key = s.ollama_api_key
+        self.model = s.ollama_model
+        base = s.ollama_base_url.rstrip("/").removesuffix("/api/chat").removesuffix("/api")
+        self.url = f"{base}/api/chat"
 
-    async def enhance(self, raw_message: str, context: str | None = None) -> tuple[str, bool, str | None]:
-        """
-        Retorna (mensagem_editada, fallback_used, model_usado)
-        Se fallback_used=True, a mensagem é a original.
-        """
-        if not self.api_key:
-            return raw_message, True, None
+    async def generate(self, system: str, prompt: str) -> str:
+        data = await _post(
+            self.url,
+            {"Authorization": f"Bearer {self.api_key}"},
+            {
+                "model": self.model,
+                "stream": False,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+            },
+        )
+        return data["message"]["content"]
 
-        user_prompt = raw_message
-        if context:
-            user_prompt = f"Contexto: {context}\n\nDados brutos:\n{raw_message}"
 
-        user_prompt += (
-            "\n\nReescreva a mensagem acima em PT-BR, de forma atraente para envio por e-mail/Telegram. "
-            "Mantenha factual. Se resultados estiverem vazios, destaque os horários."
+class GeminiClient:
+    """https://ai.google.dev/gemini-api/docs/text-generation (Interactions API)"""
+
+    def __init__(self) -> None:
+        s = get_settings()
+        self.api_key = s.gemini_api_key
+        self.model = s.gemini_model
+        self.url = f"{s.gemini_base_url.rstrip('/')}/interactions"
+
+    async def generate(self, system: str, prompt: str) -> str:
+        data = await _post(
+            self.url,
+            {"x-goog-api-key": self.api_key or "", "Api-Revision": "2026-05-20"},
+            # store=False: não guarda a conversa no Google, já que cada mensagem é independente
+            {"model": self.model, "system_instruction": system, "input": prompt, "store": False},
+        )
+        if data.get("status", "completed") != "completed":
+            raise ValueError(f"resposta com status {data['status']}")
+        return "".join(
+            part.get("text", "")
+            for step in data.get("steps", [])
+            if step.get("type") == "model_output"
+            for part in step.get("content", [])
+            if part.get("type") == "text"
         )
 
-        # Evita duplicar /api/chat se base_url já contém
-        base = self.base_url
-        if base.endswith("/api/chat"):
-            url = base
-        elif base.endswith("/api"):
-            url = f"{base}/chat"
-        else:
-            url = f"{base}/api/chat"
 
-        payload = {
-            "model": self.model,
-            "stream": False,
-            "messages": [
-                {"role": "system", "content": self.system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+CLIENTS = {"ollama": OllamaClient, "gemini": GeminiClient}
 
+
+def configured_clients() -> list[OllamaClient | GeminiClient]:
+    """Clientes com chave, na ordem de LLM_PROVIDER."""
+    clients = []
+    for name in (n.strip() for n in get_settings().llm_provider.lower().split(",")):
+        if name not in CLIENTS:
+            log.warning("LLM_PROVIDER: '%s' ignorado. Opções: %s", name, ", ".join(CLIENTS))
+            continue
+        client = CLIENTS[name]()
+        if client.api_key:
+            clients.append(client)
+    return clients
+
+
+async def enhance(raw_message: str) -> tuple[str, str | None]:
+    """Retorna (mensagem, modelo usado). Modelo None = nenhuma LLM respondeu e a mensagem é a original."""
+    system = get_settings().llm_system_prompt
+    for client in configured_clients():
         try:
-            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-                resp = await client.post(url, json=payload, headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
-                content = None
-                if "message" in data and isinstance(data["message"], dict):
-                    content = data["message"].get("content")
-                elif "response" in data:
-                    content = data["response"]
-                elif "choices" in data:
-                    content = data["choices"][0]["message"]["content"]
-
-                if content and content.strip():
-                    return content.strip(), False, self.model
-                return raw_message, True, self.model
+            text = (await client.generate(system, raw_message + INSTRUCTION)).strip()
+            if text:
+                return text, client.model
+            log.warning("LLM %s devolveu texto vazio", client.model)
+        except httpx.HTTPStatusError as e:
+            log.warning("LLM %s falhou: HTTP %s %s", client.model, e.response.status_code, e.response.text[:200])
         except Exception as e:
-            print(f"[Ollama] falhou ({e}), usando mensagem bruta")
-            return raw_message, True, self.model
-
-    def enhance_sync(self, raw_message: str, context: str | None = None) -> tuple[str, bool, str | None]:
-        import asyncio
-
-        return asyncio.run(self.enhance(raw_message, context))
+            log.warning("LLM %s falhou: %r", client.model, e)
+    return raw_message, None

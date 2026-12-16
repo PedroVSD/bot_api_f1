@@ -1,290 +1,207 @@
 """
-Provider ESPN - scraping leve das duas páginas indicadas:
+ESPN — API JSON pública usada pelo próprio site (não documentada oficialmente).
 
-- Classificação: https://www.espn.com.br/f1/classificacao  -> tabela de pilotos (PTS)
-- Notícias:      https://www.espn.com.br/f1/               -> headlines JSON embutido
+  scoreboard  -> calendário, resultado por sessão e sessão em andamento
+  standings   -> classificação do campeonato
+  news        -> notícias em PT-BR
 
-Implementa WeekendProvider para ser plugável no WeekendService
-sem alterar nenhum outro arquivo (ver app/services/weekend_service.py).
-
-Fallbacks: se parsing falhar ou ESPN bloquear, retorna lista vazia ou
-WeekendInfo genérico em vez de quebrar o pipeline.
+A ESPN informa a ordem dos pilotos, mas não equipe nem tempos.
 """
 
-import re
+import time as time_module
+from datetime import datetime, timezone
 
-import httpx
+from app.core.http import get_json
+from app.repositories.weekend_provider import CalendarProvider, WeekendNotFound
+from app.schemas.weekend import (
+    SESSION_LABELS,
+    LiveSession,
+    NewsItem,
+    SessionResultItem,
+    SessionType,
+    StandingItem,
+    WeekendInfo,
+)
 
-from app.schemas.weekend import SessionResultItem, SessionType, WeekendInfo
+ESPN_API_URL = "https://site.api.espn.com/apis"
+SEASON_CACHE_SECONDS = 60  # a temporada inteira pesa ~900 KB
 
-ESPN_CLASSIFICACAO_URL = "https://www.espn.com.br/f1/classificacao"
-ESPN_F1_URL = "https://www.espn.com.br/f1/"
-ESPN_TIMEOUT = 15.0
-HEADERS = {"User-Agent": "Mozilla/5.0 (RaceHub F1 API)"}
+# abreviação ESPN -> (tipo, chave usada em WeekendInfo.sessions)
+SESSIONS = {
+    "FP1": (SessionType.fp1, "FirstPractice"),
+    "FP2": (SessionType.fp2, "SecondPractice"),
+    "FP3": (SessionType.fp3, "ThirdPractice"),
+    "SS": (SessionType.sprint_qualifying, "SprintQualifying"),
+    "SR": (SessionType.sprint, "Sprint"),
+    "Qual": (SessionType.qualifying, "Qualifying"),
+    "Race": (SessionType.race, "Race"),
+}
+
+_season_cache: dict[str, tuple[float, list[dict]]] = {}
 
 
-class EspnProvider:
-    """Scraping ESPN BR. Usa regex + BeautifulSoup quando disponível."""
+def _parse_date(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
-    def __init__(
-        self,
-        classificacao_url: str = ESPN_CLASSIFICACAO_URL,
-        f1_url: str = ESPN_F1_URL,
-    ):
-        self.classificacao_url = classificacao_url
-        self.f1_url = f1_url
 
-    async def _fetch(self, url: str) -> str:
-        async with httpx.AsyncClient(
-            timeout=ESPN_TIMEOUT, follow_redirects=True, headers=HEADERS
-        ) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            return resp.text
+def _is_cancelled(item: dict) -> bool:
+    return item["status"]["type"]["name"] in ("STATUS_CANCELED", "STATUS_POSTPONED")
 
-    # ---------- helpers parsing ----------
 
-    def _parse_classificacao(self, html: str) -> list[SessionResultItem]:
-        """Extrai pilotos e PTS da tabela de classificação."""
-        # Tentativa 1: regex rápida (funciona sem bs4)
-        # padrão visto: <span class="hide-mobile">Nome</span> ... <span class="stat-cell">PTS</span>
-        pattern = re.compile(
-            r'<span class="hide-mobile">(.*?)</span>.*?<span class="stat-cell">(.*?)</span>',
-            re.DOTALL,
+def _session_type(competition: dict) -> SessionType | None:
+    return SESSIONS.get(competition["type"]["abbreviation"], (None, None))[0]
+
+
+def _positions(competition: dict) -> list[SessionResultItem]:
+    competitors = sorted(competition.get("competitors", []), key=lambda c: c.get("order", 999))
+    return [
+        SessionResultItem(position=str(c.get("order", "")), driver=c["athlete"]["displayName"], team="")
+        for c in competitors
+    ]
+
+
+class EspnProvider(CalendarProvider):
+    def __init__(self, api_url: str = ESPN_API_URL):
+        self.api_url = api_url.rstrip("/")
+
+    # ---------- calendário / resultados ----------
+
+    async def _season_events(self, year: str) -> list[dict]:
+        """Etapas válidas do ano, em ordem (as canceladas não contam como rodada)."""
+        cached = _season_cache.get(year)
+        if cached and time_module.monotonic() - cached[0] < SEASON_CACHE_SECONDS:
+            return cached[1]
+        data = await get_json(f"{self.api_url}/site/v2/sports/racing/f1/scoreboard", {"dates": year})
+        events = sorted((e for e in data.get("events", []) if not _is_cancelled(e)), key=lambda e: e["date"])
+        _season_cache[year] = (time_module.monotonic(), events)
+        return events
+
+    @staticmethod
+    def _parse_event(event: dict, round_: int) -> WeekendInfo:
+        sessions = {}
+        for c in event["competitions"]:
+            key = SESSIONS.get(c["type"]["abbreviation"], (None, None))[1]
+            if key:
+                start = _parse_date(c["date"])
+                sessions[key] = {"date": start.strftime("%Y-%m-%d"), "time": start.strftime("%H:%M:%SZ")}
+        race = sessions.pop("Race", None) or {"date": event["date"][:10], "time": None}
+        circuit = event.get("circuit", {})
+        address = circuit.get("address", {})
+        return WeekendInfo(
+            season=str(event["season"]["year"]),
+            round=str(round_),
+            race_name=event["name"],
+            circuit_name=circuit.get("fullName", ""),
+            locality=address.get("city", ""),
+            country=address.get("country", ""),
+            date=race["date"],
+            time=race["time"],
+            sessions=sessions,
         )
-        matches = pattern.findall(html)
-        results: list[SessionResultItem] = []
-        for idx, (driver, pts) in enumerate(matches, start=1):
-            driver = driver.strip()
-            pts = pts.strip()
-            if not driver:
-                continue
-            results.append(
-                SessionResultItem(
-                    position=str(idx),
-                    driver=driver,
-                    team="",  # ESPN não expõe equipe na tabela simplificada
-                    points=pts,
-                    time=None,
-                    status=None,
-                )
-            )
-        if results:
-            return results
 
-        # Tentativa 2: BeautifulSoup fallback
-        try:
-            from bs4 import BeautifulSoup
+    async def get_schedule(self, year: str) -> list[WeekendInfo]:
+        return [self._parse_event(e, i) for i, e in enumerate(await self._season_events(year), start=1)]
 
-            soup = BeautifulSoup(html, "lxml")
-            drivers = soup.select("span.hide-mobile")
-            pts_cells = soup.select("span.stat-cell")
-            for idx, (d, p) in enumerate(zip(drivers, pts_cells), start=1):
-                driver = d.get_text(strip=True)
-                pts = p.get_text(strip=True)
-                if driver:
-                    results.append(
-                        SessionResultItem(
-                            position=str(idx),
-                            driver=driver,
-                            team="",
-                            points=pts,
-                        )
-                    )
-            return results
-        except Exception:
-            pass
+    async def get_session_results(self, year: str, round: str, session: SessionType) -> list[SessionResultItem]:
+        events = await self._season_events(year)
+        if not round.isdigit() or not 1 <= int(round) <= len(events):
+            raise WeekendNotFound(f"Corrida não encontrada na ESPN: {year} rodada {round}")
+        for c in events[int(round) - 1]["competitions"]:
+            # só sessão encerrada é resultado; em andamento é assunto do get_live
+            if _session_type(c) == session and c["status"]["type"]["completed"]:
+                return _positions(c)
         return []
 
-    def _parse_noticias(self, html: str) -> list[dict]:
-        """Extrai headlines e links de notícias da home F1."""
-        # JSON embutido: "headline":"Título"
-        headlines = re.findall(r'"headline"\s*:\s*"([^"]+)"', html)
-        # links /f1/noticia/_/id/...
-        links = re.findall(r'href="(/f1/noticia/_/id/\d+[^"]*)"', html)
-        # dedup mantendo ordem
-        seen = set()
-        uniq_titles = []
-        for h in headlines:
-            # decodifica unicode escape se vier \u00e3o
-            try:
-                h = h.encode("utf-8").decode("unicode_escape")
-            except Exception:
-                pass
-            h = h.strip()
-            if h and h not in seen and len(h) > 15 and "Customize" not in h:
-                seen.add(h)
-                uniq_titles.append(h)
-        # pega até 10
-        noticias = []
-        for i, title in enumerate(uniq_titles[:10]):
-            link = links[i] if i < len(links) else ""
-            if link and not link.startswith("http"):
-                link = "https://www.espn.com.br" + link
-            noticias.append({"title": title, "link": link})
-        return noticias
+    # ---------- ao vivo ----------
 
-    def _noticias_to_results(self, noticias: list[dict]) -> list[SessionResultItem]:
-        """Converte notícias em SessionResultItem para exibir no Telegram/LLM."""
-        out = []
-        for idx, n in enumerate(noticias, start=1):
-            out.append(
-                SessionResultItem(
-                    position=str(idx),
-                    driver=n["title"][:60],  # usa título como 'driver' para reaproveitar schema
-                    team="ESPN Notícia",
-                    time=n["link"] or None,
-                    points=None,
-                    status=None,
-                )
-            )
-        return out
+    async def get_live(self) -> LiveSession | None:
+        """Sessão em andamento; se não houver, a última encerrada do fim de semana em destaque."""
+        data = await get_json(f"{self.api_url}/site/v2/sports/racing/f1/scoreboard")
+        return self._parse_live(data)
 
-    def _parse_corrida_quali(self, html: str) -> list[SessionResultItem]:
-        """Extrai grid de largada (qualificação) da página /f1/corrida/_/id/"""
-        # padrão: RacingPos__Position + RacingPos__Name + RacingPos__Manufacturer (+ time em outra tabela)
-        pos_pattern = re.compile(
-            r'RacingPos__Position[^>]*>(\d+)</div>.*?RacingPos__Name[^>]*>([^<]+)</div>.*?RacingPos__Manufacturer[^>]*>([^<]+)</div>',
-            re.DOTALL,
-        )
-        matches = pos_pattern.findall(html)
-        results = []
-        # tenta pegar tempo da quali na tabela de sessões: Qualificação -> 1:21.786
-        sess_time = None
-        m_time = re.search(r'Qualifi[^<]*</td>.*?RacingSessions__Time[^>]*>([^<]+)</td>', html, re.DOTALL)
-        if m_time:
-            sess_time = m_time.group(1).strip()
-        for pos, driver, team in matches[:10]:
-            results.append(
-                SessionResultItem(
-                    position=pos.strip(),
-                    driver=driver.strip(),
-                    team=team.strip(),
-                    time=sess_time if pos.strip() == "1" else None,  # só pole tem tempo nessa página
-                    points=None,
-                    status=None,
-                )
-            )
-        return results
-
-    async def _get_latest_corrida_html(self) -> str | None:
-        """Busca id da última corrida no calendário e retorna html da corrida."""
-        try:
-            cal_html = await self._fetch("https://www.espn.com.br/f1/calendario")
-            # pega primeiro id de corrida: /f1/corrida/_/id/6000...
-            m = re.search(r'/f1/corrida/_/id/(\d+)', cal_html)
-            if m:
-                corrida_id = m.group(1)
-                return await self._fetch(f"https://www.espn.com.br/f1/corrida/_/id/{corrida_id}")
-        except Exception:
-            pass
-        # fallback id conhecido de Monza 2025 (funciona como exemplo)
-        try:
-            return await self._fetch("https://www.espn.com.br/f1/corrida/_/id/600057442")
-        except Exception:
-            return None
-
-    # ---------- WeekendProvider impl ----------
-
-    async def get_current_schedule(self) -> list[WeekendInfo]:
-        """ESPN não tem calendário estruturado; retorna lista com próxima corrida estimada."""
-        try:
-            w = await self.get_next_weekend()
-            return [w]
-        except Exception:
-            return []
-
-    async def get_next_weekend(self) -> WeekendInfo:
-        """Tenta inferir próxima corrida a partir das notícias; fallback genérico."""
-        try:
-            html = await self._fetch(self.f1_url)
-            # headlines contêm "GP da Itália", "GP da Holanda"
-            headlines = re.findall(r'"headline"\s*:\s*"([^"]+)"', html)
-            # procura GP
-            next_gp = None
-            for h in headlines:
-                if "GP" in h or "Grande Prêmio" in h:
-                    next_gp = h
-                    try:
-                        next_gp = next_gp.encode("utf-8").decode("unicode_escape")
-                    except Exception:
-                        pass
-                    break
-            race_name = next_gp.strip() if next_gp else "Próxima Corrida F1 (ESPN)"
-            # tenta extrair país
-            # fallback fixo: usa classificação como contexto
-            return WeekendInfo(
-                season="2026",
-                round="?",
-                race_name=race_name[:80],
-                circuit_name="Circuito (ver ESPN)",
-                locality="Brasil",
-                country="Brasil",
-                date="2026",
-                time=None,
-                sessions={},
-            )
-        except Exception:
-            return WeekendInfo(
-                season="2026",
-                round="?",
-                race_name="F1 - ESPN",
-                circuit_name="ESPN F1",
-                locality="",
-                country="Brasil",
-                date="2026",
-                time=None,
-                sessions={},
-            )
-
-    async def get_weekend(self, year: str, round: str) -> WeekendInfo:
-        # ESPN não tem histórico por ano/round, delega para next
-        return await self.get_next_weekend()
-
-    async def get_session_results(
-        self, year: str, round: str, session: SessionType
-    ) -> list[SessionResultItem]:
-        """
-        Mapeamento ESPN:
-        - race / sprint -> classificação (PTS) de https://www.espn.com.br/f1/classificacao
-        - qualifying / sprint_qualifying -> grid de largada (top 10) da página da corrida
-        - fp1/fp2/fp3 -> notícias como placeholder
-        """
-        if session in (SessionType.race, SessionType.sprint):
-            try:
-                html = await self._fetch(self.classificacao_url)
-                results = self._parse_classificacao(html)
-                if results:
-                    return results
-            except httpx.HTTPStatusError as e:
-                if e.response.status_code == 404:
-                    return []
-                raise
-            except Exception:
-                return []
-            return []
-        if session in (SessionType.qualifying, SessionType.sprint_qualifying):
-            try:
-                html = await self._get_latest_corrida_html()
-                if html:
-                    results = self._parse_corrida_quali(html)
-                    if results:
-                        return results
-                # fallback para classificação se parsing da corrida falhar
-                html = await self._fetch(self.classificacao_url)
-                return self._parse_classificacao(html)[:10]
-            except Exception:
-                return []
+    @staticmethod
+    def _parse_live(data: dict) -> LiveSession | None:
+        sessions = [
+            (event, c)
+            for event in data.get("events", [])
+            for c in event["competitions"]
+            if _session_type(c) and not _is_cancelled(c)
+        ]
+        by_state = {
+            state: sorted((s for s in sessions if s[1]["status"]["type"]["state"] == state), key=lambda s: s[1]["date"])
+            for state in ("in", "post", "pre")
+        }
+        if by_state["in"]:
+            status, (event, c) = "live", by_state["in"][-1]
+        elif by_state["post"]:
+            status, (event, c) = "finished", by_state["post"][-1]
+        elif by_state["pre"]:
+            status, (event, c) = "scheduled", by_state["pre"][0]
         else:
-            # Treinos -> notícias como placeholder de "resultados"
-            try:
-                html = await self._fetch(self.f1_url)
-                noticias = self._parse_noticias(html)
-                return self._noticias_to_results(noticias)
-            except Exception:
-                return []
+            return None
+        session = _session_type(c)
+        assert session is not None
+        is_race = session in (SessionType.race, SessionType.sprint)
+        return LiveSession(
+            id=c["id"],
+            status=status,
+            race_name=event["name"],
+            session_type=session,
+            session_label=SESSION_LABELS[session],
+            start=_parse_date(c["date"]),
+            lap=(c["status"].get("period") or None) if is_race else None,
+            detail=c["status"]["type"].get("detail"),
+            positions=_positions(c),
+        )
 
+    # ---------- campeonato ----------
 
-# Alias para compatibilidade com factory
-EspnStandingsProvider = EspnProvider
-EspnNewsProvider = EspnProvider
+    async def get_standings(self) -> list[StandingItem]:
+        return self._parse_standings(await get_json(f"{self.api_url}/v2/sports/racing/f1/standings"))
+
+    @staticmethod
+    def _parse_standings(data: dict) -> list[StandingItem]:
+        for group in data.get("children", []):
+            table = group["standings"]
+            if not table["entries"] or "athlete" not in table["entries"][0]:
+                continue  # construtores
+            out = []
+            for entry in table["entries"]:
+                stats = {s["name"]: s.get("displayValue") for s in entry["stats"]}
+                out.append(
+                    StandingItem(
+                        position=stats.get("rank") or "",
+                        driver=entry["athlete"]["displayName"],
+                        points=stats.get("championshipPts") or "0",
+                        season=str(table["season"]),
+                    )
+                )
+            return out
+        return []
+
+    # ---------- notícias ----------
+
+    async def get_news(self, limit: int = 10) -> list[NewsItem]:
+        data = await get_json(
+            f"{self.api_url}/site/v2/sports/racing/f1/news", {"lang": "pt", "region": "br", "limit": 30}
+        )
+        return self._parse_news(data)[:limit]
+
+    @staticmethod
+    def _parse_news(data: dict) -> list[NewsItem]:
+        out = []
+        for a in data.get("articles", []):
+            link = a.get("links", {}).get("web", {}).get("href")
+            if a.get("type") == "Media" or not link:  # vídeos misturam outras categorias
+                continue
+            published = a.get("published")
+            out.append(
+                NewsItem(
+                    title=a["headline"],
+                    link=link,
+                    source="ESPN",
+                    published=_parse_date(published) if published else None,
+                    summary=a.get("description"),
+                )
+            )
+        return sorted(out, key=lambda n: n.published or datetime.min.replace(tzinfo=timezone.utc), reverse=True)

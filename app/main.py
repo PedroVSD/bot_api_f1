@@ -1,68 +1,49 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
+from app.repositories.weekend_provider import WeekendNotFound
 from app.routers.prediction import router as prediction_router
 from app.routers.weekend import router as weekend_router
+from app.services.bot_service import get_bot
+from app.services.weekend_service import UnknownProvider
 
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # startup: inicia bot Telegram em background se configurado
-    bot = None
-    try:
-        from app.services.bot_service import get_bot
-
-        bot = get_bot()
-        if bot.is_enabled():
-            await bot.start()
-            logger.info("Bot Telegram iniciado (polling)")
-        else:
-            logger.info("Bot Telegram desabilitado (sem BOT_TOKEN)")
-    except Exception as e:
-        logger.warning("Falha ao iniciar bot: %s", e)
+    bot = get_bot()
+    if not bot.is_enabled():
+        logger.info("Bot Telegram desabilitado (sem TELEGRAM_BOT_TOKEN)")
+    await bot.start()
     yield
-    # shutdown
-    if bot:
-        try:
-            await bot.stop()
-        except Exception:
-            pass
+    await bot.stop()
 
 
 app = FastAPI(
     title="RaceHub - F1 API",
-    description="API de Fórmula 1 com módulo de atualizações de fim de semana (treinos/sprint/quali/corrida) via Ollama Cloud + email/telegram + Motorsport (UOL/com)",
-    version="0.3.0",
+    description="Notícias, calendário, resultados e acompanhamento ao vivo da Fórmula 1",
+    version="0.4.0",
     lifespan=lifespan,
 )
 
-# Módulo isolado: fim de semana de corrida (não altera rotas existentes)
 app.include_router(weekend_router)
 app.include_router(prediction_router)
 
 
+@app.exception_handler(WeekendNotFound)
+async def weekend_not_found(request: Request, exc: WeekendNotFound):
+    return JSONResponse({"detail": str(exc)}, status_code=404)
+
+
+@app.exception_handler(UnknownProvider)
+async def unknown_provider(request: Request, exc: UnknownProvider):
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
 @app.get("/")
 def home():
-    return "Bem vindo ao F1 vrum"
-
-@app.get("/ola")
-def ola():
-    return {"Message": "Olá da API"}
-
-@app.get("/drivers")
-def drivers():
-    lista_drivers = ["Verstappen, Leclerc, Antonelli"]
-    return lista_drivers
-
-@app.get("/teams")
-def teams():
-    teams_list = ["RBR, Ferrari, Mclaren, Mercedes"]
-    return teams_list
-
-@app.get("/circuits")
-def circuits():
-    return ["Monza", "Interlagos", "Silverstone"]
+    return {"name": "RaceHub", "docs": "/docs"}

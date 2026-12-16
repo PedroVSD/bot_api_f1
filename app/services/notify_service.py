@@ -5,6 +5,7 @@ Ambos são opcionais e lidos via variáveis de ambiente.
 Se não configurados, o dispatch apenas reporta skip.
 """
 
+import html
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -16,6 +17,8 @@ import httpx
 from app.core.config import get_settings
 
 TELEGRAM_TIMEOUT = 15.0
+TELEGRAM_CHUNK = 3000  # limite da API é 4096; a folga cobre os escapes do MarkdownV2
+ITALIC = r"(?<!\S)_([^_\n]+)_(?!\S)"
 
 
 def _escape_markdownv2(text: str) -> str:
@@ -75,13 +78,25 @@ def _markdown_to_telegram_markdownv2(text: str) -> str:
 
     text = re.sub(r"\[(.+?)\]\((.+?)\)", repl_link, text)
 
-    # 4) Escapa o restante
+    # 4) _itálico_ (só quando delimitado por espaço/borda, para não pegar URLs)
+    italics: dict[str, str] = {}
+
+    def repl_italic(m: re.Match) -> str:
+        placeholder = f"ZZITALIC{len(italics)}ZZ"
+        italics[placeholder] = f"_{_escape_markdownv2(m.group(1))}_"
+        return placeholder
+
+    text = re.sub(ITALIC, repl_italic, text, flags=re.MULTILINE)
+
+    # 5) Escapa o restante
     text = _escape_markdownv2(text)
 
-    # 5) Listas "*   item" do LLM viraram "\*   item" após escape -> converte para "• "
+    # 6) Listas "*   item" do LLM viraram "\*   item" após escape -> converte para "• "
     text = re.sub(r"^\\\*(\s+)", "• ", text, flags=re.MULTILINE)
 
-    # 6) Restaura placeholders (já escapados)
+    # 7) Restaura placeholders (já escapados); itálico primeiro, pois pode conter os outros
+    for ph, val in italics.items():
+        text = text.replace(ph, val)
     for ph, val in bolds.items():
         text = text.replace(ph, val)
     for ph, val in codes.items():
@@ -89,7 +104,7 @@ def _markdown_to_telegram_markdownv2(text: str) -> str:
     for ph, val in links.items():
         text = text.replace(ph, val)
 
-    # 7) Limpa linhas vazias duplicadas deixadas pelo ---
+    # 8) Limpa linhas vazias duplicadas deixadas pelo ---
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
@@ -98,10 +113,44 @@ def _strip_markdown(text: str) -> str:
     """Remove símbolos markdown para fallback plain-text."""
     plain = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
     plain = re.sub(r"`(.+?)`", r"\1", plain)
+    plain = re.sub(ITALIC, r"\1", plain, flags=re.MULTILINE)
     plain = re.sub(r"^\s*---\s*$", "", plain, flags=re.MULTILINE)
     plain = re.sub(r"^\*\s+", "• ", plain, flags=re.MULTILINE)
     plain = re.sub(r"\[(.+?)\]\(.+?\)", r"\1", plain)
     return plain
+
+
+def split_message(text: str, limit: int = TELEGRAM_CHUNK) -> list[str]:
+    """Divide em blocos de até `limit` caracteres, sem cortar linhas quando possível."""
+    chunks, current = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if current and len(current) + len(line) + 1 > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = f"{current}\n{line}" if current else line
+    return chunks + [current] if current.strip() else chunks
+
+
+async def send_telegram(client: httpx.AsyncClient, token: str, chat_id: int | str, text: str) -> str | None:
+    """Envia em MarkdownV2, com fallback para texto puro. Retorna o erro, ou None se deu certo."""
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    for chunk in split_message(text):
+        payload = {"chat_id": chat_id, "disable_web_page_preview": True}
+        resp = await client.post(
+            url, json={**payload, "text": _markdown_to_telegram_markdownv2(chunk), "parse_mode": "MarkdownV2"}
+        )
+        if resp.status_code != 200:
+            resp = await client.post(url, json={**payload, "text": _strip_markdown(chunk)})
+        if resp.status_code != 200:
+            return resp.text[:200]
+    return None
 
 
 class EmailNotifier:
@@ -127,8 +176,8 @@ class EmailNotifier:
             msg["To"] = ", ".join(self.to_addrs)
             msg["Subject"] = subject
             msg.attach(MIMEText(body, "plain", "utf-8"))
-            html = body.replace("\n", "<br>")
-            msg.attach(MIMEText(f"<html><body><pre>{html}</pre></body></html>", "html", "utf-8"))
+            html_body = html.escape(body).replace("\n", "<br>")
+            msg.attach(MIMEText(f"<html><body><pre>{html_body}</pre></body></html>", "html", "utf-8"))
 
             with smtplib.SMTP(self.host, self.port, timeout=10) as server:
                 if self.use_tls:
@@ -153,37 +202,20 @@ class TelegramNotifier:
     async def send(self, text: str) -> tuple[bool, str]:
         if not self.is_configured():
             return False, "Telegram não configurado (BOT_TOKEN / CHAT_ID)"
-        # Converte markdown padrão (**bold**) para MarkdownV2 do Telegram (*bold*)
-        md_text = _markdown_to_telegram_markdownv2(text)
-        plain_text = _strip_markdown(text)
-        url = f"https://api.telegram.org/bot{self.token}/sendMessage"
         ok_count = 0
         errors = []
         async with httpx.AsyncClient(timeout=TELEGRAM_TIMEOUT) as client:
             for chat_id in self.chat_ids:
                 try:
-                    # 1) Tenta MarkdownV2 (markdown renderizado)
-                    resp = await client.post(
-                        url, json={"chat_id": chat_id, "text": md_text, "parse_mode": "MarkdownV2"}
-                    )
-                    if resp.status_code == 200:
-                        ok_count += 1
-                        continue
-                    # 2) Fallback: MarkdownV2 falhou (ex: escaping), tenta sem parse_mode com texto limpo
-                    resp2 = await client.post(url, json={"chat_id": chat_id, "text": plain_text})
-                    if resp2.status_code == 200:
-                        ok_count += 1
-                    else:
-                        errors.append(f"{chat_id}: {resp.text[:200]}")
-                except Exception as e:
-                    errors.append(f"{chat_id}: {e}")
+                    error = await send_telegram(client, self.token or "", chat_id, text)
+                except httpx.HTTPError as e:
+                    error = type(e).__name__  # a mensagem completa pode conter a URL com o token
+                if error:
+                    errors.append(f"{chat_id}: {error}")
+                else:
+                    ok_count += 1
         if ok_count == len(self.chat_ids):
             return True, f"Enviado para {ok_count} chat(s)"
         if ok_count > 0:
             return True, f"Parcial: {ok_count}/{len(self.chat_ids)} - {'; '.join(errors)}"
         return False, "; ".join(errors) or "Falha desconhecida"
-
-    def send_sync(self, text: str) -> tuple[bool, str]:
-        import asyncio
-
-        return asyncio.run(self.send(text))

@@ -1,144 +1,114 @@
-from fastapi import APIRouter, Query
+import secrets
 
-from app.schemas.weekend import NotifyRequest, NotifyResponse, SessionType, WeekendInfo
-from app.services.weekend_service import get_next_weekend_info, get_schedule, process_weekend
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+
+from app.core.config import get_settings
+from app.core.timezone import get_local_tz
+from app.schemas.weekend import (
+    LiveSession,
+    NewsItem,
+    NotifyRequest,
+    NotifyResponse,
+    SessionType,
+    StandingItem,
+    WeekendInfo,
+)
+from app.services import live_service, news_service, standings_service
+from app.services.bot_service import COMMANDS, FOCUS_DRIVERS, get_bot
+from app.services.llm_service import configured_clients
+from app.services.weekend_service import (
+    build_message,
+    get_next_weekend_info,
+    get_schedule,
+    parse_sources,
+    process_weekend,
+)
 
 router = APIRouter(prefix="/weekend", tags=["Weekend - Fim de semana de corrida"])
 
-
-@router.get("/next", summary="Próximo fim de semana (calendário)", response_model=WeekendInfo)
-async def next_weekend(
-    provider: str | None = Query(None, description="Provider: jolpica, espn, globo, openf1, motorsport, all"),
-):
-    """
-    Retorna a próxima corrida do calendário.
-    Fonte padrão Jolpica, alternativas espn/globo/openf1/motorsport/all via ?provider=motorsport
-    """
-    return await get_next_weekend_info(provider)
+PROVIDER_HELP = "Dados: jolpica, espn, openf1. Notícias: google, espn, globo, motorsport. Aceita lista com vírgula ou 'all'"
 
 
-@router.get("/schedule", summary="Calendário completo da temporada", response_model=list[WeekendInfo])
-async def schedule(
-    provider: str | None = Query(None, description="Provider: jolpica, espn, globo, openf1, motorsport, all"),
-):
-    """Calendário completo da temporada atual."""
-    return await get_schedule(provider)
+def require_api_key(x_api_key: str | None = Header(None)) -> None:
+    expected = get_settings().notify_api_key
+    if not expected:
+        raise HTTPException(503, "Defina NOTIFY_API_KEY no .env para habilitar este endpoint")
+    if not secrets.compare_digest((x_api_key or "").encode(), expected.encode()):
+        raise HTTPException(401, "Header X-API-Key ausente ou inválido")
 
 
-@router.get("/preview", summary="Prévia da mensagem (sem LLM/ sem envio)")
+@router.get("/next", summary="Próxima corrida", response_model=WeekendInfo)
+async def next_weekend(provider: str | None = Query(None, description=PROVIDER_HELP)):
+    return await get_next_weekend_info(provider or "all")
+
+
+@router.get("/schedule", summary="Calendário da temporada", response_model=list[WeekendInfo])
+async def schedule(provider: str | None = Query(None, description=PROVIDER_HELP)):
+    return await get_schedule(provider or "all")
+
+
+@router.get("/live", summary="Sessão ao vivo (ou a última encerrada)", response_model=LiveSession | None)
+async def live():
+    """Posições da ESPN. As mensagens da direção de prova (OpenF1) só aparecem ~30 min após a sessão."""
+    return await live_service.get_live()
+
+
+@router.get("/news", summary="Notícias (Google, ESPN, ge.globo, Motorsport)", response_model=list[NewsItem])
+async def news(limit: int = Query(8, ge=1, le=20, description="Quantidade de notícias")):
+    return await news_service.get_news(limit)
+
+
+@router.get("/standings", summary="Classificação do campeonato", response_model=list[StandingItem])
+async def standings():
+    return await standings_service.get_standings()
+
+
+@router.get("/preview", summary="Texto bruto que iria para a LLM (não envia nada)")
 async def preview(
-    session_type: SessionType = Query(..., description="Sessão: fp1, fp2, fp3, qualifying, sprint, race"),
-    year: str | None = Query(None, description="Ano, ex: 2025. Default = temporada atual/próxima corrida"),
-    round: str | None = Query(None, description="Rodada, ex: 1. Default = próxima corrida"),
-    provider: str | None = Query(None, description="Provider: jolpica, espn, globo, openf1, motorsport, all (multi-fonte)"),
+    session_type: SessionType = Query(..., description="Sessão"),
+    year: str | None = Query(None, description="Ano, ex: 2026"),
+    round: str | None = Query(None, description="Rodada. Default = corrida recente ou próxima"),
+    provider: str | None = Query(None, description=PROVIDER_HELP),
 ):
-    """Gera a mensagem bruta (factual) para uma sessão, sem passar pela LLM e sem notificar."""
-    req = NotifyRequest(session_type=session_type, year=year, round=round, dry_run=True, force_llm=False, provider=provider)
-    result = await process_weekend(req)
-    return {
-        "weekend": result.weekend,
-        "session_type": result.session_type,
-        "raw_message": result.raw_message,
-        "provider": provider or "jolpica",
-    }
+    weekend, raw_message = await build_message(
+        NotifyRequest(session_type=session_type, year=year, round=round, provider=provider)
+    )
+    return {"weekend": weekend, "session_type": session_type, "raw_message": raw_message}
 
 
-@router.post("/notify", summary="Pipeline completo: ingest -> LLM -> email/telegram", response_model=NotifyResponse)
+@router.post(
+    "/notify",
+    summary="Fontes -> LLM -> e-mail/Telegram",
+    response_model=NotifyResponse,
+    dependencies=[Depends(require_api_key)],
+)
 async def notify(request: NotifyRequest):
     """
-    Pipeline completo:
+    Exige o header `X-API-Key` (valor de `NOTIFY_API_KEY`).
 
-    1. **Ingest**: busca dados da sessão em APIs/sites de esporte (Jolpica F1 por padrão)
-    2. **LLM**: envia o texto bruto para Ollama Cloud para reescrita/editar a mensagem (se OLLAMA_API_KEY configurada)
-    3. **Notify**: envia por email e/ou Telegram (se SMTP/Telegram configurados)
-
-    - `dry_run=true` -> não envia, só retorna `enhanced_message`
-    - `channels` -> filtrar ["email"] ou ["telegram"]
-    - `force_llm=false` -> pula LLM
+    - `dry_run=true`: não envia, só retorna a mensagem
+    - `channels`: filtra ["email"] ou ["telegram"]
+    - `force_llm=false`: pula a LLM
     """
     return await process_weekend(request)
 
 
-@router.get("/health", summary="Verifica configuração dos canais")
+@router.get("/health", summary="Configuração dos canais e do bot")
 async def health():
-    from app.core.config import get_settings
-    from app.core.timezone import get_local_tz
-    from app.services.bot_service import get_bot
-
     s = get_settings()
     bot = get_bot()
-    try:
-        tz = str(get_local_tz().key)  # type: ignore
-    except Exception:
-        tz = "UTC"
+    data_sources, news_sources = parse_sources()
     return {
-        "ingest_provider": s.weekend_provider,
-        "providers": {
-            "jolpica": s.jolpica_base_url,
-            "espn": {"classificacao": s.espn_classificacao_url, "f1": s.espn_f1_url},
-            "globo": {"home": s.globo_home_url, "calendario": s.globo_calendario_url},
-            "openf1": s.openf1_base_url,
-            "motorsport": {
-                "news": s.motorsport_news_url,
-                "uol": s.motorsport_uol_url,
-                "standings": s.motorsport_standings_url,
-                "schedule": s.motorsport_schedule_url,
-            },
-        },
-        "timezone": {"local": tz},
-        "ollama": {
-            "configured": s.has_ollama_config(),
-            "model": s.ollama_model,
-            "base_url": s.ollama_base_url,
-        },
-        "email": {
-            "configured": s.has_email_config(),
-            "host": s.smtp_host,
-            "to": s.smtp_to,
-        },
+        "sources": {"data": data_sources, "news": news_sources},
+        "timezone": str(get_local_tz()),
+        "llm": [c.model for c in configured_clients()],
+        "email": {"configured": s.has_email_config()},
+        "notify_enabled": bool(s.notify_api_key),
         "telegram": {
             "configured": s.has_telegram_config(),
-            "chat_id": s.telegram_chat_id,
             "bot_enabled": bot.is_enabled(),
-            "bot_running": bool(bot._running) if hasattr(bot, "_running") else False,
-            "commands": ["/news", "/race", "/quali", "/driver <nome>", "/drivers", "/help"],
+            "bot_running": bot.is_running(),
+            "commands": [f"/{name}" for name, _ in COMMANDS],
+            "focus_drivers": FOCUS_DRIVERS,
         },
-    }
-
-
-# --- Endpoints extras para bot / debug (também usáveis via HTTP) ---
-
-
-@router.get("/news", summary="Notícias F1 (Motorsport UOL + Motorsport.com)")
-async def news(limit: int = Query(8, ge=1, le=20, description="Quantidade de notícias")):
-    """Retorna últimas notícias combinadas UOL + Motorsport.com."""
-    from app.repositories.motorsport_provider import MotorsportProvider
-
-    mp = MotorsportProvider()
-    data = await mp.get_news(limit=limit)
-    return {"count": len(data), "news": data}
-
-
-@router.get("/standings", summary="Pontuação campeonato 2026 (Motorsport standings)")
-async def standings():
-    """Retorna classificação atual do campeonato."""
-    from app.repositories.motorsport_provider import MotorsportProvider
-
-    mp = MotorsportProvider()
-    data = await mp.get_standings()
-    return {"count": len(data), "standings": data}
-
-
-@router.get("/bot-info", summary="Info do bot Telegram")
-async def bot_info():
-    from app.services.bot_service import FOCUS_DRIVERS, get_bot
-    from app.core.timezone import get_local_tz
-
-    bot = get_bot()
-    return {
-        "enabled": bot.is_enabled(),
-        "running": bool(bot._running) if hasattr(bot, "_running") else False,
-        "focus_drivers": FOCUS_DRIVERS,
-        "timezone": str(get_local_tz().key) if hasattr(get_local_tz(), "key") else "UTC",
-        "commands": ["/news", "/race", "/quali", "/driver", "/drivers", "/help"],
     }

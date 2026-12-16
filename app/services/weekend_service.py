@@ -1,208 +1,212 @@
 """
-Orquestrador: ingest -> LLM -> notify
+Orquestrador: fontes -> LLM -> notificação.
+
+Fontes de DADOS dizem o que aconteceu na pista; fontes de NOTÍCIAS dão contexto.
+A ESPN é as duas coisas.
 """
+
+import asyncio
+import logging
+from datetime import datetime, timezone
 
 from app.core.config import get_settings
 from app.repositories.espn_provider import EspnProvider
-from app.repositories.globo_provider import GloboProvider
-from app.repositories.motorsport_provider import MotorsportProvider
 from app.repositories.openf1_provider import OpenF1Provider
-from app.repositories.weekend_provider import JolpicaProvider, build_raw_message
-from app.schemas.weekend import NotifyRequest, NotifyResponse, WeekendInfo
-from app.services.llm_service import OllamaClient
+from app.repositories.weekend_provider import (
+    CalendarProvider,
+    JolpicaProvider,
+    WeekendNotFound,
+    build_raw_message,
+    race_start,
+)
+from app.schemas.weekend import (
+    NotifyRequest,
+    NotifyResponse,
+    SessionResultItem,
+    SessionType,
+    StandingItem,
+    WeekendInfo,
+)
+from app.services.llm_service import enhance
+from app.services.news_service import NEWS_SOURCES, get_news
 from app.services.notify_service import EmailNotifier, TelegramNotifier
+from app.services.standings_service import get_standings
+
+log = logging.getLogger(__name__)
+
+# Ordem de preferência para resultados: da mais completa (tempos, pontos, equipe) à mais simples
+DATA_SOURCES = ("jolpica", "openf1", "espn")
+LABELS = {"jolpica": "Jolpica", "openf1": "OpenF1", "espn": "ESPN"}
+ALIASES = {"ge": "globo", "ge.globo": "globo", "uol": "motorsport", "google_news": "google", "open_f1": "openf1"}
+
+SESSION_KEYS = {
+    SessionType.fp1: "FirstPractice",
+    SessionType.fp2: "SecondPractice",
+    SessionType.fp3: "ThirdPractice",
+    SessionType.sprint_qualifying: "SprintQualifying",
+    SessionType.sprint: "Sprint",
+    SessionType.qualifying: "Qualifying",
+}
 
 
-def get_provider(name: str | None = None):
+class UnknownProvider(ValueError):
+    """Nome de fonte inexistente."""
+
+
+def parse_sources(raw: str | None = None) -> tuple[list[str], list[str]]:
+    """'espn,google' -> (fontes de dados, fontes de notícias)."""
+    names = [n.strip() for n in (raw or get_settings().weekend_provider).lower().split(",") if n.strip()]
+    if not names or any(n in ("all", "multi", "todos") for n in names):
+        return list(DATA_SOURCES), list(NEWS_SOURCES)
+    names = [ALIASES.get(n, n) for n in names]
+    unknown = [n for n in names if n not in DATA_SOURCES and n not in NEWS_SOURCES]
+    if unknown:
+        valid = ", ".join(dict.fromkeys(DATA_SOURCES + NEWS_SOURCES))
+        raise UnknownProvider(f"Fonte desconhecida: {', '.join(unknown)}. Opções: {valid}, all")
+    data = [n for n in DATA_SOURCES if n in names]
+    return data or list(DATA_SOURCES), [n for n in NEWS_SOURCES if n in names]
+
+
+def _data_provider(name: str) -> CalendarProvider:
     s = get_settings()
-    provider_name = (name or s.weekend_provider or "jolpica").lower().strip()
-    # suporte a lista "jolpica,espn" — pega primeiro para compatibilidade
-    provider_name = provider_name.split(",")[0].strip()
-    if provider_name in ("all", "multi", "todos"):
-        return get_providers("jolpica,espn,globo,openf1,motorsport")[0]
-    if provider_name in ("espn", "espn_provider", "espn_standings", "espn_news"):
-        return EspnProvider(
-            classificacao_url=s.espn_classificacao_url,
-            f1_url=s.espn_f1_url,
-        )
-    if provider_name in ("openf1", "open_f1"):
-        return OpenF1Provider(base_url=s.openf1_base_url)
-    if provider_name in ("globo", "ge", "ge.globo", "globo_provider"):
-        return GloboProvider(home_url=s.globo_home_url, calendario_url=s.globo_calendario_url)
-    if provider_name in ("motorsport", "motorsport_provider", "motorsport_com", "motosport", "uol"):
-        return MotorsportProvider(
-            news_url=s.motorsport_news_url,
-            uol_url=s.motorsport_uol_url,
-            standings_url=s.motorsport_standings_url,
-            schedule_url=s.motorsport_schedule_url,
-        )
-    # default jolpica + aliases
-    return JolpicaProvider(base_url=s.jolpica_base_url)
+    if name == "espn":
+        return EspnProvider(s.espn_api_url)
+    if name == "openf1":
+        return OpenF1Provider(s.openf1_base_url)
+    return JolpicaProvider(s.jolpica_base_url)
 
 
-def get_providers(names: str | None = None) -> list:
-    """Retorna lista de providers para síntese multi-fonte."""
-    s = get_settings()
-    raw = (names or s.weekend_provider or "jolpica").lower().strip()
-    if raw in ("all", "multi", "todos"):
-        raw = "jolpica,espn,globo,openf1,motorsport"
-    parts = [p.strip() for p in raw.split(",") if p.strip()]
-    if not parts:
-        parts = ["jolpica"]
-    providers = []
-    for p in parts:
-        if p in ("espn", "espn_provider", "espn_standings", "espn_news"):
-            providers.append(EspnProvider(classificacao_url=s.espn_classificacao_url, f1_url=s.espn_f1_url))
-        elif p in ("openf1", "open_f1"):
-            providers.append(OpenF1Provider(base_url=s.openf1_base_url))
-        elif p in ("globo", "ge", "ge.globo", "globo_provider"):
-            providers.append(GloboProvider(home_url=s.globo_home_url, calendario_url=s.globo_calendario_url))
-        elif p in ("motorsport", "motorsport_provider", "motorsport_com", "motosport", "uol", "motorsport_uol"):
-            providers.append(
-                MotorsportProvider(
-                    news_url=s.motorsport_news_url,
-                    uol_url=s.motorsport_uol_url,
-                    standings_url=s.motorsport_standings_url,
-                    schedule_url=s.motorsport_schedule_url,
-                )
-            )
-        else:
-            providers.append(JolpicaProvider(base_url=s.jolpica_base_url))
-    return providers
+def get_provider(name: str | None = None) -> CalendarProvider:
+    """Uma única fonte de dados (a preferida entre as pedidas)."""
+    return _data_provider(parse_sources(name)[0][0])
 
 
-def _label_for(provider) -> str:
-    name = provider.__class__.__name__.replace("Provider", "")
-    mapping = {
-        "Jolpica": "Jolpica (Ergast)",
-        "Espn": "ESPN Brasil",
-        "OpenF1": "OpenF1 Live",
-        "Globo": "ge.globo",
-        "Ge": "ge.globo",
-        "Motorsport": "Motorsport.com/UOL",
-    }
-    return mapping.get(name, name)
-
-
-async def build_multi_source_raw(session_type, year: str | None, round_: str | None, providers: list) -> tuple[str, WeekendInfo]:
-    """Busca cada provider em paralelo e concatena blocos para a LLM sintetizar."""
-    import asyncio
-
-    async def fetch_one(p):
+async def _first_calendar(names: list[str], fetch):
+    """Tenta as fontes em ordem, começando pela ESPN, que publica o calendário seguinte mais cedo."""
+    for name in sorted(names, key=lambda n: n != "espn"):
         try:
-            if year and round_:
-                wk = await p.get_weekend(year, round_)
-                yr, rd = year, round_
-            else:
-                wk = await p.get_next_weekend()
-                yr, rd = wk.season, wk.round
-            results = await p.get_session_results(yr, rd, session_type)
-            raw = build_raw_message(wk, session_type, results)
-            return wk, raw, None
+            result = await fetch(_data_provider(name))
+            if result:
+                return result
         except Exception as e:
-            return None, f"[{_label_for(p)}] erro: {e}", str(e)
+            log.warning("Calendário: fonte %s falhou: %r", name, e)
+    raise WeekendNotFound("Corrida não encontrada nas fontes consultadas")
 
-    results = await asyncio.gather(*[fetch_one(p) for p in providers])
-    # usa weekend do primeiro que sucedeu como principal
-    main_weekend = next((wk for wk, _, err in results if wk is not None), None)
-    if not main_weekend:
-        # fallback genérico
-        from app.schemas.weekend import WeekendInfo
-        main_weekend = WeekendInfo(season=year or "2026", round=round_ or "?", race_name="F1 Weekend", circuit_name="", locality="", country="", date="", sessions={})
 
-    blocks = []
-    for (wk, raw, err), p in zip(results, providers):
-        label = _label_for(p)
-        if err:
-            blocks.append(f"--- {label} ---\n{raw}")
-        else:
-            blocks.append(f"--- {label} ---\n{raw}")
+async def get_next_weekend_info(provider_name: str | None = None) -> WeekendInfo:
+    return await _first_calendar(parse_sources(provider_name)[0], lambda p: p.get_next_weekend())
 
-    header = f"📦 SÍNTESE MULTI-FONTE ({', '.join(_label_for(p) for p in providers)}) — {len(blocks)} fontes\n"
-    header += "Instrução para LLM: sintetize em UMA mensagem única, coerente, em PT-BR, combinando horários/resultados/notícias. Priorize fatos concordantes, cite divergências se houver. Não invente.\n\n"
-    combined = header + "\n\n".join(blocks)
-    return combined, main_weekend
+
+async def get_current_weekend_info(provider_name: str | None = None) -> WeekendInfo:
+    return await _first_calendar(parse_sources(provider_name)[0], lambda p: p.get_current_weekend())
+
+
+async def get_schedule(provider_name: str | None = None) -> list[WeekendInfo]:
+    return await _first_calendar(parse_sources(provider_name)[0], lambda p: p.get_current_schedule())
+
+
+async def get_results(
+    weekend: WeekendInfo, session: SessionType, names: list[str] | None = None
+) -> tuple[list[SessionResultItem], str | None]:
+    """Resultado da melhor fonte que já o publicou, e o nome dela."""
+    names = names or list(DATA_SOURCES)
+    answers = await asyncio.gather(
+        *[_data_provider(n).get_session_results(weekend.season, weekend.round, session) for n in names],
+        return_exceptions=True,
+    )
+    for name, answer in zip(names, answers):
+        if isinstance(answer, BaseException):
+            log.warning("Resultados: fonte %s falhou: %r", name, answer)
+        elif answer:
+            return answer, LABELS[name]
+    return [], None
+
+
+def _session_start(weekend: WeekendInfo, session: SessionType) -> datetime | None:
+    if session == SessionType.race:
+        return race_start(weekend)
+    slot = weekend.sessions.get(SESSION_KEYS[session])
+    if not slot or not slot.get("time"):
+        return None
+    return datetime.fromisoformat(f"{slot['date']}T{slot['time'].replace('Z', '')}").replace(tzinfo=timezone.utc)
+
+
+async def _track_events(weekend: WeekendInfo, session: SessionType) -> list[str]:
+    start = _session_start(weekend, session)
+    if not start:
+        return []
+    try:
+        return await OpenF1Provider(get_settings().openf1_base_url).get_track_events(start)
+    except Exception as e:
+        log.warning("Direção de prova indisponível: %r", e)
+        return []
+
+
+def _standings_block(standings: list[StandingItem]) -> str:
+    lines = [f"Classificação atual do campeonato {standings[0].season} (pilotos):"]
+    lines += [f"{s.position}. {s.driver}{f' ({s.team})' if s.team else ''} - {s.points} pts" for s in standings[:10]]
+    return "\n".join(lines)
+
+
+async def build_message(request: NotifyRequest) -> tuple[WeekendInfo, str]:
+    """Reúne dados, campeonato, direção de prova e notícias em um texto factual."""
+    data_names, news_names = parse_sources(request.provider)
+    if request.year and request.round:
+        year, round_ = request.year, request.round
+        weekend = await _first_calendar(data_names, lambda p: p.get_weekend(year, round_))
+    else:
+        weekend = await _first_calendar(data_names, lambda p: p.get_current_weekend())
+
+    results, source = await get_results(weekend, request.session_type, data_names)
+    blocks = [build_raw_message(weekend, request.session_type, results)]
+    if source:
+        blocks[0] += f"\n(Fonte: {source})"
+
+    if results and "openf1" in data_names:
+        events = await _track_events(weekend, request.session_type)
+        if events:
+            blocks.append("Direção de prova (em inglês, oficial):\n" + "\n".join(f"- {e}" for e in events))
+
+    standings = await get_standings()
+    # ao pedir uma temporada antiga, a classificação atual só confundiria
+    if standings and standings[0].season == weekend.season:
+        blocks.append(_standings_block(standings))
+
+    if news_names:
+        news = await get_news(limit=8, sources=news_names)
+        if news:
+            lines = [f"- {n.title} ({n.source}){f': {n.summary}' if n.summary else ''}" for n in news]
+            blocks.append("Notícias recentes:\n" + "\n".join(lines))
+
+    return weekend, "\n\n".join(blocks)
 
 
 async def process_weekend(request: NotifyRequest) -> NotifyResponse:
-    settings = get_settings()
-    is_multi = False
-    raw_provider = request.provider or settings.weekend_provider or "jolpica"
-    # detecta multi-fonte: "all" ou lista com vírgula
-    if raw_provider and ("," in raw_provider or raw_provider.strip().lower() in ("all", "multi", "todos")):
-        is_multi = True
+    weekend, raw_message = await build_message(request)
 
-    if is_multi:
-        providers = get_providers(raw_provider)
-        # year/round se passados, usa para todos; senão resolve dentro de build_multi
-        raw_message, weekend = await build_multi_source_raw(request.session_type, request.year, request.round, providers)
-        # contexto extra para LLM
-        multi_context = f"Síntese de {len(providers)} fontes: {', '.join(_label_for(p) for p in providers)}. Combine horários, classificação e notícias."
-    else:
-        provider = get_provider(raw_provider)
-        if request.year and request.round:
-            year, round_ = request.year, request.round
-            weekend = await provider.get_weekend(year, round_)
-        else:
-            weekend = await provider.get_next_weekend()
-            year, round_ = weekend.season, weekend.round
-        results = await provider.get_session_results(year, round_, request.session_type)
-        raw_message = build_raw_message(weekend, request.session_type, results)
-        multi_context = None
-
-    llm_used = False
-    fallback = True
-    enhanced = raw_message
+    enhanced, llm_model = raw_message, None
     if request.force_llm:
-        client = OllamaClient()
-        # se multi-fonte, passa contexto para LLM sintetizar
-        ctx = multi_context if is_multi else None
-        enhanced, fallback, _ = await client.enhance(raw_message, context=ctx)
-        llm_used = not fallback
-    else:
-        enhanced = raw_message
+        enhanced, llm_model = await enhance(raw_message)
 
     dispatched: dict = {"email": None, "telegram": None, "reasons": {}}
-
     if request.dry_run:
         dispatched["reasons"]["dry_run"] = "dry_run=true, nenhum envio realizado"
     else:
         channels = request.channels or ["email", "telegram"]
         if "email" in channels:
-            notifier = EmailNotifier()
-            if notifier.is_configured():
-                subject = f"[F1] {weekend.race_name} - {request.session_type.value}"
-                ok, msg = notifier.send(subject, enhanced)
-                dispatched["email"] = ok
-                dispatched["reasons"]["email"] = msg
-            else:
-                dispatched["email"] = False
-                dispatched["reasons"]["email"] = "SMTP não configurado"
+            subject = f"[F1] {weekend.race_name} - {request.session_type.value}"
+            ok, msg = await asyncio.to_thread(EmailNotifier().send, subject, enhanced)
+            dispatched["email"], dispatched["reasons"]["email"] = ok, msg
         if "telegram" in channels:
-            notifier = TelegramNotifier()
-            if notifier.is_configured():
-                ok, msg = await notifier.send(enhanced)
-                dispatched["telegram"] = ok
-                dispatched["reasons"]["telegram"] = msg
-            else:
-                dispatched["telegram"] = False
-                dispatched["reasons"]["telegram"] = "Telegram não configurado"
+            ok, msg = await TelegramNotifier().send(enhanced)
+            dispatched["telegram"], dispatched["reasons"]["telegram"] = ok, msg
 
     return NotifyResponse(
         weekend=weekend,
         session_type=request.session_type,
         raw_message=raw_message,
         enhanced_message=enhanced,
-        llm_used=llm_used,
+        llm_used=llm_model is not None,
+        llm_model=llm_model,
         dispatched=dispatched,
     )
-
-
-async def get_next_weekend_info(provider_name: str | None = None) -> WeekendInfo:
-    provider = get_provider(provider_name)
-    return await provider.get_next_weekend()
-
-
-async def get_schedule(provider_name: str | None = None) -> list[WeekendInfo]:
-    provider = get_provider(provider_name)
-    return await provider.get_current_schedule()
